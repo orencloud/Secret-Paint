@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Secret Paint",
     "author": "orencloud",
-    "version": (2, 1, 12),
+    "version": (2, 1, 13),
     "blender": (4, 5, 0),
     "location": "Object + Target + Q",
     "description": "Paint the selected object on top of the active one",
@@ -3167,7 +3167,8 @@ class right_click_delete_while_painting(bpy.types.Operator):
 
     def _restore_density_settings(self, context):
         global _SECRET_PAINT_1731_RIGHT_DELETE_ACTIVE
-        if self._token != _SECRET_PAINT_1731_RIGHT_DELETE_TOKEN:
+        if (not _SECRET_PAINT_1731_RIGHT_DELETE_ACTIVE or
+                self._token != _SECRET_PAINT_1731_RIGHT_DELETE_TOKEN):
             return None
         try:
             density_brush = getattr(self, "_density_brush", None)
@@ -3179,7 +3180,14 @@ class right_click_delete_while_painting(bpy.types.Operator):
             pass
         finally:
             try:
-                self._restore_original_brush(context)
+                if (
+                    context.mode == 'SCULPT_CURVES' and
+                    context.scene == self._stroke_scene and
+                    context.workspace == self._stroke_workspace and
+                    context.tool_settings.curves_sculpt.brush == self._temporary_brush and
+                    self._workspace_tool_id(context) == self._temporary_tool_id
+                ):
+                    self._restore_original_brush(context)
             except Exception:
                 pass
             if self._token == _SECRET_PAINT_1731_RIGHT_DELETE_TOKEN:
@@ -3218,6 +3226,8 @@ class right_click_delete_while_painting(bpy.types.Operator):
         )
         self._original_asset_key = self._brush_asset_key(curves_sculpt)
         self._original_tool_id = self._workspace_tool_id(context)
+        self._stroke_scene = context.scene
+        self._stroke_workspace = context.workspace
         self._density_brush = None
 
         _SECRET_PAINT_1731_RIGHT_DELETE_TOKEN += 1
@@ -3225,6 +3235,8 @@ class right_click_delete_while_painting(bpy.types.Operator):
         _SECRET_PAINT_1731_RIGHT_DELETE_ACTIVE = True
 
         density_brush = self._activate_density_brush(context)
+        self._temporary_brush = getattr(curves_sculpt, "brush", None)
+        self._temporary_tool_id = self._workspace_tool_id(context)
         if density_brush is None:
             self._restore_density_settings(context)
             return {'CANCELLED'}
@@ -3266,7 +3278,8 @@ class right_click_delete_while_painting(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
     def modal(self, context, event):
-        if event.type == 'RIGHTMOUSE' and event.value == 'RELEASE':
+        if ((event.type == 'RIGHTMOUSE' and event.value == 'RELEASE') or
+                event.type in {'RET', 'SPACE'}):
             self._restore_density_settings(context)
             return {'FINISHED', 'PASS_THROUGH'}
         if event.type in {'ESC', 'WINDOW_DEACTIVATE'}:
@@ -6127,17 +6140,31 @@ def _secret_paint_q_pick_object(
         picked = None
     if picked in (ignored_objects or ()):
         picked = None
+    view_layer = context.view_layer
+    view_layer_objects = view_layer.objects
+
+    def is_in_view_layer(obj):
+        if obj is None:
+            return False
+        try:
+            named_object = view_layer_objects.get(obj.name)
+            if named_object is None or named_object == obj:
+                return named_object is not None
+            return any(layer_object == obj for layer_object in view_layer_objects)
+        except (AttributeError, ReferenceError):
+            return False
+
     picked_is_valid_plant_target = (
-        _secret_paint_q_is_paint_system(picked) or
+        is_in_view_layer(picked) and
         (
-            picked is not None and
+            _secret_paint_q_is_paint_system(picked) or
             getattr(picked, "type", None) in {"MESH", "EMPTY", "CURVE"}
         )
     )
     fallback_is_valid_plant_target = (
-        _secret_paint_q_is_paint_system(keep_candidate_on_miss) or
+        is_in_view_layer(keep_candidate_on_miss) and
         (
-            keep_candidate_on_miss is not None and
+            _secret_paint_q_is_paint_system(keep_candidate_on_miss) or
             getattr(keep_candidate_on_miss, "type", None) in {
                 "MESH", "EMPTY", "CURVE",
             }
@@ -6146,34 +6173,36 @@ def _secret_paint_q_pick_object(
     if (not picked_is_valid_plant_target and
             fallback_is_valid_plant_target):
         picked = keep_candidate_on_miss
+    elif not picked_is_valid_plant_target:
+        picked = None
     expected = []
     if picked is not None:
         expected.append(picked)
         is_paint_system = _secret_paint_q_is_paint_system(picked)
         if is_paint_system:
             brush_object = _secret_paint_q_single_system_brush_object(picked)
-            if brush_object is not None:
+            if is_in_view_layer(brush_object):
                 expected.append(brush_object)
     outline_changed = False
     current_selected = list(context.selected_objects)
     for obj in current_selected:
         if obj not in expected:
-            obj.select_set(False)
+            obj.select_set(False, view_layer=view_layer)
             outline_changed = True
     for obj in expected:
-        if not obj.select_get():
-            obj.select_set(True)
+        if not obj.select_get(view_layer=view_layer):
+            obj.select_set(True, view_layer=view_layer)
             outline_changed = True
-    if active_to_preserve is not None:
-        if context.view_layer.objects.active != active_to_preserve:
-            context.view_layer.objects.active = active_to_preserve
+    if is_in_view_layer(active_to_preserve):
+        if view_layer_objects.active != active_to_preserve:
+            view_layer_objects.active = active_to_preserve
             outline_changed = True
         if (active_to_preserve not in expected and
-                active_to_preserve.select_get()):
-            active_to_preserve.select_set(False)
+                active_to_preserve.select_get(view_layer=view_layer)):
+            active_to_preserve.select_set(False, view_layer=view_layer)
             outline_changed = True
-    elif picked is not None and context.view_layer.objects.active != picked:
-        context.view_layer.objects.active = picked
+    elif picked is not None and view_layer_objects.active != picked:
+        view_layer_objects.active = picked
         outline_changed = True
     if outline_changed and context.area:
         context.area.tag_redraw()
